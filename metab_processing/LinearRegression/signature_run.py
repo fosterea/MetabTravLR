@@ -37,7 +37,20 @@ if __name__ == '__main__':
     ap.add_argument('--targets', default=None,
                     help='comma-separated subset of all_targets(cfg) to compute in THIS job '
                          '(for fanning one dataset across concurrent jobs); default = all')
+    # Run-spec fan-out by SHARD (not by label string -- cell-type labels contain commas/spaces,
+    # which don't survive a shell CLI). Each job derives its own disjoint slice of runspecs(cfg)
+    # deterministically, so the labels never need to be spelled out on the command line.
+    ap.add_argument('--n-shards', type=int, default=1,
+                    help='split this dataset''s run-spec labels into N contiguous shards for '
+                         'concurrent jobs; THIS job computes only --shard (default 1 = no split)')
+    ap.add_argument('--shard', type=int, default=0,
+                    help='0-based shard index to compute when --n-shards > 1 (default 0)')
     args = ap.parse_args()
+
+    if args.n_shards < 1:
+        ap.error('--n-shards must be >= 1')
+    if not (0 <= args.shard < args.n_shards):
+        ap.error(f'--shard must be in [0, {args.n_shards})')
 
     targets = None
     if args.targets is not None:
@@ -70,4 +83,18 @@ if __name__ == '__main__':
         overrides['exclude_factor_groups'] = exclude_factor_groups
     if overrides:
         cfg = replace(cfg, **overrides)
-    compute_dataset(cfg, overwrite=args.overwrite, targets=targets)
+
+    # Translate the shard into the concrete run-spec labels for this job (contiguous slice of
+    # runspecs(cfg), the single source of truth shared with the viewers). Factor/y/cov
+    # overrides don't change the label set, so this is stable across all shards.
+    labels = None
+    if args.n_shards > 1:
+        import numpy as np
+        from metab_processing.LinearRegression.signature_batch import runspecs
+        all_labels = [s['label'] for s in runspecs(cfg)]
+        labels = [str(l) for l in np.array_split(all_labels, args.n_shards)[args.shard]]
+        if not labels:                       # more shards than labels -> this one has no work
+            print(f'shard {args.shard}/{args.n_shards}: no run labels in this slice, nothing to do')
+            sys.exit(0)
+
+    compute_dataset(cfg, overwrite=args.overwrite, targets=targets, labels=labels)

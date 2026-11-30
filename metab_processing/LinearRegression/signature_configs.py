@@ -90,7 +90,8 @@ class DatasetConfig:
     target_signatures: list         # predicted (pseudo-gene targets)
     neg_controls: list = field(default_factory=list)
     # cancer-only
-    t_cell_types: list = field(default_factory=list)
+    t_cell_types: list = field(default_factory=list)   # cell types the regression FITS on
+    # (name is historical -- for `breast_allcells` this is EVERY cell type, not just T cells)
     cancer_factors: list = field(default_factory=list)
     vessel: dict = field(default_factory=dict)
     manual_sets: dict = field(default_factory=dict)   # {name: [literal gene list]} targets
@@ -179,6 +180,29 @@ CONFIGS = {
         target_signatures=TCELL_TARGETS + METABOLIC_TARGETS, neg_controls=NEG_CONTROL,
         cancer_factors=BREAST_FACTORS + CANCER_FACTORS, vessel=VESSEL,
         manual_sets=MANUAL_NEG_CONTROLS, sweep_penalties=SWEEP_PENALTIES,
+        slurm_hint='savio3 htc'),
+
+    # Breast, but the regression runs on EVERY cell type (not just T cells) for the single
+    # HALLMARK_HYPOXIA target. Same data/factors as `breast`; the dispatch passes the usual
+    # --factor-group both --y-transform cpm --covariates n_total_genes, so it caches under
+    # breast_allcells/fg_both/y_cpm__cov_n_total_genes. runspecs -> all_pooled +
+    # all_pooled_cov_cell_type + one {ct}_only per cell type below.
+    'breast_allcells': DatasetConfig(
+        name='breast_allcells', kind='cancer',
+        adata_path=f'{DATA_DIR}/Atera/FFPE_Human_Breast_Cancer/LinearRegression/hvgall_x_adata.h5ad',
+        cell_type_col='cell_type',
+        t_cell_types=[                          # every breast cell type -> one {ct}_only run each
+            '11q13 High Grade DCIS Cells', 'CAFs, Low Grade DCIS Associated',
+            'Luminal-like Amorphous DCIS Cells', 'Basal-like Structured DCIS Cells',
+            'Endothelial Cells', 'Myoepithelial Cells', 'Pericytes', 'T Lymphocytes',
+            'CXCL14+ Fibroblasts', 'Dendritic Cells', 'CAFs, High Grade DCIS Associated',
+            'Macrophages', 'Plasma & Mast Cell Mixture', '11q13 High Grade DCIS Cells (Mitotic)',
+            '11q13 High Grade DCIS Tumor Cells (G1/S)', 'Plasma Cells', 'Myeloid Cells',
+            'Apocrine Cells', 'Mast Cells',
+        ],
+        target_signatures=['HALLMARK_HYPOXIA'], neg_controls=[],
+        cancer_factors=BREAST_FACTORS + CANCER_FACTORS, vessel=VESSEL,
+        sweep_penalties=SWEEP_PENALTIES,
         slurm_hint='savio3 htc'),
 
     'colon': DatasetConfig(

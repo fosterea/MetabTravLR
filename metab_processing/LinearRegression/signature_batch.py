@@ -216,7 +216,7 @@ def compute_run(adata, name, genes, spec, cfg, raw=False):
     return res, sub
 
 
-def compute_dataset(cfg, overwrite=False, targets=None):
+def compute_dataset(cfg, overwrite=False, targets=None, labels=None):
     """Compute + cache every (target, run-spec) result for `cfg`, skipping work already
     cached unless `overwrite=True`.
 
@@ -264,6 +264,23 @@ def compute_dataset(cfg, overwrite=False, targets=None):
     raw_names = {cfg.single_gene} if (cfg.kind == 'colon' and cfg.single_gene) else set()
     specs = runspecs(cfg)
 
+    # Optional run-spec fan-out: restrict THIS job to a subset of run-spec labels (like
+    # `targets`), so a single-target / many-cell-type dataset can be split across concurrent
+    # jobs. Each job writes its own disjoint per-(target, label) cache files; the collision
+    # guard + membership JSON below still run over the FULL spec grid. None = every spec.
+    run_specs = specs
+    if labels is not None:
+        want_labels = list(dict.fromkeys(labels))        # dedupe, preserve caller order
+        all_labels = [s['label'] for s in specs]
+        unknown = [l for l in want_labels if l not in all_labels]
+        if unknown:
+            raise ValueError(f'{cfg.name}: unknown run labels {unknown}; valid are {all_labels}')
+        want_set = set(want_labels)
+        run_specs = [s for s in specs if s['label'] in want_set]
+        if not run_specs:                                # empty selection -> nothing to do
+            _log('no run labels selected, nothing to do')
+            return
+
     # Guard against two distinct (signature, label) pairs slugging to the same cache file.
     # Run over the FULL target list (not just this job's subset) so a collision between two
     # targets that land in DIFFERENT fan-out slices is still caught -- otherwise each job
@@ -274,8 +291,8 @@ def compute_dataset(cfg, overwrite=False, targets=None):
         dupes = sorted({f for f in fnames if fnames.count(f) > 1})
         raise ValueError(f'{cfg.name}: cache filename collision from _slug: {dupes}')
 
-    # This job's own combos drive the short-circuit + compute loop (its slice only).
-    combos = [(name, spec['label']) for name in target_names for spec in specs]
+    # This job's own combos drive the short-circuit + compute loop (its target x label slice).
+    combos = [(name, spec['label']) for name in target_names for spec in run_specs]
 
     # Short-circuit a fully-done dataset BEFORE loading adata / fetching MSigDB / diffusing
     # factors. A combo is "done" if its parquet OR a .skip marker exists -- so a dataset with
@@ -386,7 +403,7 @@ def compute_dataset(cfg, overwrite=False, targets=None):
         raw = name in raw_names
         # A manual set is a valid target even though it's absent from the MSigDB library.
         missing_set = (not raw) and (name not in library) and (name not in cfg.manual_sets)
-        for spec in specs:
+        for spec in run_specs:
             p = cache_path(cfg, name, spec['label'])
             m = _skip_marker(cfg, name, spec['label'])
             if not overwrite and (p.exists() or m.exists()):

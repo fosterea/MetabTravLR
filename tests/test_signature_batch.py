@@ -480,6 +480,83 @@ class ComputeDatasetTargetsSubsetTests(unittest.TestCase):
             pd.testing.assert_frame_equal(full, split)
 
 
+class ComputeDatasetLabelsSubsetTests(unittest.TestCase):
+    """`compute_dataset(cfg, labels=...)` restricts the compute loop to a subset of the
+    run-spec labels -- the mechanism behind fanning a single-target / many-cell-type dataset
+    across concurrent jobs by cell type. Disjoint label slices must each compute only their own
+    specs and together reproduce exactly the full-run cache."""
+
+    def _setup(self, seed):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        adata = _make_store_adata(seed)                  # cell types T1, T2, other
+        adata_path = os.path.join(tmp, "adata.h5ad")
+        adata.write_h5ad(adata_path)
+        cfg = _minimal_cfg(name="lab", kind="cancer", adata_path=adata_path, cache_root=tmp,
+                           t_cell_types=["T1", "T2"],    # -> all_pooled, all_pooled_cov, T1_only, T2_only
+                           target_signatures=["S1"], neg_controls=[],
+                           cancer_factors=[], vessel={}, method="OLS", n_sub=3)
+        library = {"S1": ["A", "B", "C"]}
+        return cfg, library
+
+    def test_labels_restricts_compute_to_the_subset(self):
+        cfg, library = self._setup(31)
+        with mock.patch.object(sb.sh, "load_msigdb", return_value=library):
+            sb.compute_dataset(cfg, labels=["T1_only"])
+        self.assertIsNotNone(sb.load_res(cfg, "S1", "T1_only"))
+        for other in ("T2_only", "all_pooled", "all_pooled_cov_cell_type"):
+            self.assertIsNone(sb.load_res(cfg, "S1", other))
+            self.assertFalse(sb._skip_marker(cfg, "S1", other).exists())
+        # Membership is still written in full (every job needs the complete sidecar).
+        import json
+        self.assertTrue(os.path.exists(os.path.join(cfg.cache_dir, "_membership.json")))
+
+    def test_unknown_label_raises(self):
+        cfg, library = self._setup(32)
+        with mock.patch.object(sb.sh, "load_msigdb", return_value=library):
+            with self.assertRaises(ValueError):
+                sb.compute_dataset(cfg, labels=["T1_only", "NOPE_only"])
+
+    def test_duplicate_and_unordered_labels_dedupe(self):
+        cfg, library = self._setup(33)
+        with mock.patch.object(sb.sh, "load_msigdb", return_value=library):
+            sb.compute_dataset(cfg, labels=["T2_only", "T1_only", "T2_only"])
+        self.assertIsNotNone(sb.load_res(cfg, "S1", "T1_only"))
+        self.assertIsNotNone(sb.load_res(cfg, "S1", "T2_only"))
+        self.assertIsNone(sb.load_res(cfg, "S1", "all_pooled"))
+
+    def test_empty_labels_is_a_noop_without_loading_adata(self):
+        cfg, library = self._setup(34)
+        reads = {"n": 0}
+        real_read = sb.sc.read_h5ad
+
+        def counting_read(path, *a, **k):
+            reads["n"] += 1
+            return real_read(path, *a, **k)
+
+        with mock.patch.object(sb.sh, "load_msigdb", return_value=library), \
+             mock.patch.object(sb.sc, "read_h5ad", side_effect=counting_read):
+            sb.compute_dataset(cfg, labels=[])
+        self.assertEqual(reads["n"], 0)
+        self.assertFalse(os.path.exists(os.path.join(cfg.cache_dir, "_membership.json")))
+
+    def test_disjoint_label_slices_reproduce_full_run(self):
+        cfg_full, library = self._setup(35)
+        with mock.patch.object(sb.sh, "load_msigdb", return_value=library):
+            sb.compute_dataset(cfg_full)
+
+        cfg_s, lib_s = self._setup(35)
+        with mock.patch.object(sb.sh, "load_msigdb", return_value=lib_s):
+            sb.compute_dataset(cfg_s, labels=["all_pooled", "all_pooled_cov_cell_type"])
+            sb.compute_dataset(cfg_s, labels=["T1_only", "T2_only"])
+
+        for label in ("all_pooled", "all_pooled_cov_cell_type", "T1_only", "T2_only"):
+            full = sb.load_res(cfg_full, "S1", label)
+            split = sb.load_res(cfg_s, "S1", label)
+            self.assertIsNotNone(split, f"{label} missing from the split run")
+            pd.testing.assert_frame_equal(full, split)
+
+
 class ManualSetTests(unittest.TestCase):
     """A manual (non-MSigDB) target set is resolved from its literal gene list, computed
     (not treated as missing), and appears in membership with the factor-split report."""
